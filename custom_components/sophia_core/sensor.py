@@ -11,6 +11,8 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
+from . import SOPHIA_CORE_VERSION
+
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "sophia_core"
@@ -48,7 +50,9 @@ async def async_setup_entry(
                 await sensor.async_update()
                 sensor.async_write_ha_state()
     
-    async_track_time_interval(hass, periodic_llm_check, timedelta(minutes=5))
+    entry.async_on_unload(
+        async_track_time_interval(hass, periodic_llm_check, timedelta(minutes=5))
+    )
 
 
 class SophiaCoreStatusSensor(SensorEntity):
@@ -76,7 +80,7 @@ class SophiaCoreStatusSensor(SensorEntity):
         uptime = datetime.now() - self._startup_time
         
         return {
-            "version": "1.5.1",
+            "version": SOPHIA_CORE_VERSION,
             "startup_time": self._startup_time.isoformat(),
             "uptime": str(uptime).split('.')[0],  # Remove microseconds
             "uptime_seconds": int(uptime.total_seconds())
@@ -120,6 +124,12 @@ class SophiaLLMStatusSensor(SensorEntity):
             "url": self._health_data.get("url", ""),
             "model": self._health_data.get("model", ""),
             "provider": self._health_data.get("provider", "unknown"),
+            "backend": self._health_data.get("backend", "unknown"),
+            "api": self._health_data.get("api"),
+            "note": self._health_data.get("note"),
+            "broker_service": self._health_data.get("broker_service"),
+            "broker_active_service": self._health_data.get("broker_active_service"),
+            "broker_queue_depth": self._health_data.get("broker_queue_depth"),
             "last_check": self._health_data.get("last_check", "never"),
             "available_models": self._health_data.get("available_models", []),
             "error": self._health_data.get("error", None),

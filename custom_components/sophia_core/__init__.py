@@ -16,9 +16,25 @@ from homeassistant.core import HomeAssistant, Event, callback
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
+from . import llm_backends
+from .llm_backends import (
+    BACKEND_BROKER,
+    LLMBackendConfig,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "sophia_core"
+SOPHIA_CORE_VERSION = "1.6.1-beta.1"
+
+# hass.data key for the LLM client object. Unlike hass.data[DOMAIN] it is
+# kept across core reloads (see async_setup_entry).
+SHARED_LLM_CLIENT_KEY = f"{DOMAIN}_shared_llm_client"
+
+# hass.data key for the module registry. Kept across core reloads so the
+# modules that registered with core stay registered (they do not re-register
+# when only core reloads).
+SHARED_REGISTRY_KEY = f"{DOMAIN}_shared_registry"
 PLATFORMS = ["sensor"]
 
 # Event types
@@ -428,15 +444,16 @@ class SophiaLLMClient:
                                  (useful when the prompt is long but the search
                                   term should be concise)
 
-    All mechanics are hidden from the caller. The Ollama native pipeline and
-    full token/performance tracking are untouched by augmentation.
+    All mechanics are hidden from the caller. The LLM backend (Ollama,
+    any OpenAI-compatible server such as vLLM, or the GPU broker) is chosen
+    in the integration config; see llm_backends.py. Every backend returns
+    the same result shape: a dict whose "response" key holds the answer.
     """
 
     def __init__(
         self,
         hass: HomeAssistant,
-        url: str,
-        model: str,
+        backend_config: LLMBackendConfig,
         event_logger: SophiaEventLogger,
         token_tracker: TokenUsageTracker,
         searxng_url: str = DEFAULT_SEARXNG_URL,
@@ -444,29 +461,70 @@ class SophiaLLMClient:
         tei_url: str = DEFAULT_TEI_URL,
     ):
         self.hass = hass
-        self.url = url
-        self.model = model
+        self.backend_config = backend_config
         self.event_logger = event_logger
         self.token_tracker = token_tracker
         self.searxng_url = searxng_url.rstrip("/")
         self.qdrant_url = qdrant_url.rstrip("/")
         self.tei_url = tei_url.rstrip("/")
         self._request_count = 0
-        self.provider = self._detect_provider(url)
+        self._api: Optional[str] = None
+        self._api_lock = asyncio.Lock()
 
-    def _detect_provider(self, url: str) -> str:
-        """Detect LLM provider from URL"""
-        url_lower = url.lower()
-        if "openai" in url_lower or "api.openai.com" in url_lower:
-            return "openai"
-        elif "anthropic" in url_lower or "api.anthropic.com" in url_lower:
-            return "anthropic"
-        elif "together" in url_lower:
-            return "together"
-        elif "groq" in url_lower:
-            return "groq"
-        else:
-            return "ollama"
+    def reconfigure(
+        self,
+        backend_config: LLMBackendConfig,
+        event_logger: SophiaEventLogger,
+        token_tracker: TokenUsageTracker,
+        searxng_url: str = DEFAULT_SEARXNG_URL,
+        qdrant_url: str = DEFAULT_QDRANT_URL,
+        tei_url: str = DEFAULT_TEI_URL,
+    ) -> None:
+        """Apply new settings to this client object (used on core reload)."""
+        self.backend_config = backend_config
+        self.event_logger = event_logger
+        self.token_tracker = token_tracker
+        self.searxng_url = searxng_url.rstrip("/")
+        self.qdrant_url = qdrant_url.rstrip("/")
+        self.tei_url = tei_url.rstrip("/")
+        self._api = None
+
+    # Kept for modules and dashboards that read these attributes.
+    @property
+    def url(self) -> str:
+        return self.backend_config.base_url
+
+    @property
+    def model(self) -> str:
+        return self.backend_config.model
+
+    @property
+    def backend(self) -> str:
+        return self.backend_config.backend
+
+    @property
+    def provider(self) -> str:
+        return self.backend_config.label
+
+    def _session(self):
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+        return async_get_clientsession(self.hass)
+
+    async def _get_api(self) -> str:
+        """Resolve (and cache) the API flavor for the configured backend."""
+        if self._api is not None:
+            return self._api
+        async with self._api_lock:
+            if self._api is None:
+                api, _svc = await llm_backends.resolve_api(
+                    self._session(), self.backend_config
+                )
+                self._api = api
+                _LOGGER.info(
+                    "LLM backend %s at %s uses the %s API",
+                    self.provider, self.url, api
+                )
+        return self._api
 
     # ------------------------------------------------------------------
     # Web search support (SearXNG)
@@ -972,54 +1030,6 @@ class SophiaLLMClient:
             return []
 
     # ------------------------------------------------------------------
-    # Token extraction (unchanged from original)
-    # ------------------------------------------------------------------
-
-    def _extract_tokens_from_response(
-        self, response_data: Dict[str, Any], prompt: str, response_text: str
-    ) -> tuple:
-        """Extract token counts and timing from API response (provider-specific).
-
-        Returns (input_tokens, output_tokens, timing_dict)
-        """
-        timing = {
-            "eval_duration_ns": 0,
-            "prompt_eval_duration_ns": 0,
-            "total_duration_ns": 0,
-            "load_duration_ns": 0,
-        }
-
-        if self.provider == "ollama":
-            input_tokens = response_data.get("prompt_eval_count", 0)
-            output_tokens = response_data.get("eval_count", 0)
-            timing["eval_duration_ns"] = response_data.get("eval_duration", 0)
-            timing["prompt_eval_duration_ns"] = response_data.get("prompt_eval_duration", 0)
-            timing["total_duration_ns"] = response_data.get("total_duration", 0)
-            timing["load_duration_ns"] = response_data.get("load_duration", 0)
-        elif self.provider == "openai":
-            usage = response_data.get("usage", {})
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
-        elif self.provider == "anthropic":
-            usage = response_data.get("usage", {})
-            input_tokens = usage.get("input_tokens", 0)
-            output_tokens = usage.get("output_tokens", 0)
-        elif self.provider in ("together", "groq"):
-            usage = response_data.get("usage", {})
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
-        else:
-            input_tokens = 0
-            output_tokens = 0
-
-        if input_tokens == 0:
-            input_tokens = self.token_tracker.estimate_tokens(prompt)
-        if output_tokens == 0:
-            output_tokens = self.token_tracker.estimate_tokens(response_text)
-
-        return input_tokens, output_tokens, timing
-
-    # ------------------------------------------------------------------
     # Main generate() entry point
     # ------------------------------------------------------------------
 
@@ -1103,138 +1113,151 @@ class SophiaLLMClient:
         else:
             final_prompt = prompt
 
-        # --- send to Ollama (native pipeline, unchanged) ---
+        # --- send to the configured LLM backend (see llm_backends.py) ---
+        self._request_count += 1
+
+        _LOGGER.debug(
+            "LLM request from %s via %s%s: %s...",
+            module_id,
+            self.provider,
+            " [" + ", ".join(augmentation_log) + "]" if augmentation_log else "",
+            final_prompt[:100]
+        )
+
+        self.event_logger.log_event("llm_request", {
+            "module_id": module_id,
+            "prompt_length": len(final_prompt),
+            "original_prompt_length": len(prompt),
+            "augmented": bool(augmentation_log),
+            "augmentation": augmentation_log,
+            "context": context,
+            "provider": self.provider,
+        })
+
         try:
-            self._request_count += 1
-
-            _LOGGER.debug(
-                "LLM request from %s%s: %s...",
-                module_id,
-                " [" + ", ".join(augmentation_log) + "]" if augmentation_log else "",
-                final_prompt[:100]
+            api = await self._get_api()
+            data = await llm_backends.generate(
+                self._session(), self.backend_config, api, final_prompt, module_id
             )
-
-            self.event_logger.log_event("llm_request", {
-                "module_id": module_id,
-                "prompt_length": len(final_prompt),
-                "original_prompt_length": len(prompt),
-                "augmented": bool(augmentation_log),
-                "augmentation": augmentation_log,
-                "context": context,
-                "provider": self.provider,
-            })
-
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"{self.url}/api/generate",
-                    json={
-                        "model": self.model,
-                        "prompt": final_prompt,
-                        "stream": False,
-                    },
-                    timeout=aiohttp.ClientTimeout(total=120)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        response_text = data.get("response", "")
-
-                        input_tokens, output_tokens, timing = (
-                            self._extract_tokens_from_response(
-                                data, final_prompt, response_text
-                            )
-                        )
-
-                        usage_stats = self.token_tracker.record_usage(
-                            module_id=module_id or "unknown",
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            provider=self.provider,
-                            model=self.model,
-                            eval_duration_ns=timing["eval_duration_ns"],
-                            prompt_eval_duration_ns=timing["prompt_eval_duration_ns"],
-                            total_duration_ns=timing["total_duration_ns"],
-                            load_duration_ns=timing["load_duration_ns"],
-                        )
-
-                        tps = usage_stats.get("last_tokens_per_second", 0.0)
-                        latency_ms = (
-                            round(timing["total_duration_ns"] / 1e6, 1)
-                            if timing["total_duration_ns"] else 0.0
-                        )
-
-                        _LOGGER.info(
-                            "LLM response for %s: %d out / %d in tokens | %.1f t/s | %.0f ms%s",
-                            module_id, output_tokens, input_tokens, tps, latency_ms,
-                            " [" + ", ".join(augmentation_log) + "]" if augmentation_log else ""
-                        )
-
-                        self.event_logger.log_event("llm_response_success", {
-                            "module_id": module_id,
-                            "response_length": len(response_text),
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                            "total_tokens": input_tokens + output_tokens,
-                            "provider": self.provider,
-                            "augmentation": augmentation_log,
-                        })
-
-                        self.hass.bus.async_fire(EVENT_LLM_RESPONSE, {
-                            "module_id": module_id,
-                            "success": True,
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                        })
-
-                        data["_token_usage"] = {
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                            "total_tokens": input_tokens + output_tokens,
-                            "provider": self.provider,
-                            "estimated_cost": usage_stats.get("estimated_cost", 0.0),
-                            "tokens_per_second": tps,
-                            "latency_ms": latency_ms,
-                            "time_to_first_token_ms": round(
-                                (timing["load_duration_ns"] + timing["prompt_eval_duration_ns"])
-                                / 1e6, 1
-                            ) if (
-                                timing["load_duration_ns"] or timing["prompt_eval_duration_ns"]
-                            ) else 0.0,
-                            "augmentation": augmentation_log,
-                        }
-
-                        return data
-                    else:
-                        _LOGGER.error("LLM request failed: HTTP %d", response.status)
-                        self.event_logger.log_event("llm_request_failed", {
-                            "module_id": module_id,
-                            "status": response.status,
-                        })
-                        return None
-
-        except Exception as e:
-            _LOGGER.error("LLM error: %s", e)
+        except Exception as e:  # noqa: BLE001 - modules expect None on any failure
+            # Re-resolve the API on the next call in case the backend changed.
+            self._api = None
+            message = str(e) or e.__class__.__name__
+            status = getattr(e, "status", None)
+            _LOGGER.error(
+                "LLM request from %s failed (%s at %s): %s",
+                module_id, self.provider, self.url, message
+            )
             self.event_logger.log_event("llm_request_failed", {
                 "module_id": module_id,
-                "error": str(e),
+                "provider": self.provider,
+                "status": status,
+                "error": message,
             })
             return None
 
+        parsed = data.pop("_parsed", {}) or {}
+        attempts = data.pop("_attempts", 1)
+        response_text = data.get("response", "") or ""
+        if not response_text:
+            _LOGGER.warning(
+                "LLM returned an empty answer for %s (%s)", module_id, self.provider
+            )
+
+        timing = parsed.get("timing") or {
+            "eval_duration_ns": 0,
+            "prompt_eval_duration_ns": 0,
+            "total_duration_ns": 0,
+            "load_duration_ns": 0,
+        }
+        input_tokens = parsed.get("input_tokens") or self.token_tracker.estimate_tokens(
+            final_prompt
+        )
+        output_tokens = parsed.get("output_tokens") or self.token_tracker.estimate_tokens(
+            response_text
+        )
+
+        usage_stats = self.token_tracker.record_usage(
+            module_id=module_id or "unknown",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            provider=self.provider,
+            model=self.model,
+            eval_duration_ns=timing["eval_duration_ns"],
+            prompt_eval_duration_ns=timing["prompt_eval_duration_ns"],
+            total_duration_ns=timing["total_duration_ns"],
+            load_duration_ns=timing["load_duration_ns"],
+        )
+
+        tps = usage_stats.get("last_tokens_per_second", 0.0)
+        latency_ms = (
+            round(timing["total_duration_ns"] / 1e6, 1)
+            if timing["total_duration_ns"] else 0.0
+        )
+
+        _LOGGER.info(
+            "LLM response for %s: %d out / %d in tokens | %.1f t/s | %.0f ms | %s%s%s",
+            module_id, output_tokens, input_tokens, tps, latency_ms, self.provider,
+            f" | {attempts} attempts" if attempts > 1 else "",
+            " [" + ", ".join(augmentation_log) + "]" if augmentation_log else ""
+        )
+
+        self.event_logger.log_event("llm_response_success", {
+            "module_id": module_id,
+            "response_length": len(response_text),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "provider": self.provider,
+            "augmentation": augmentation_log,
+        })
+
+        self.hass.bus.async_fire(EVENT_LLM_RESPONSE, {
+            "module_id": module_id,
+            "success": True,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        })
+
+        data["_token_usage"] = {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "provider": self.provider,
+            "estimated_cost": usage_stats.get("estimated_cost", 0.0),
+            "tokens_per_second": tps,
+            "latency_ms": latency_ms,
+            "time_to_first_token_ms": round(
+                (timing["load_duration_ns"] + timing["prompt_eval_duration_ns"])
+                / 1e6, 1
+            ) if (
+                timing["load_duration_ns"] or timing["prompt_eval_duration_ns"]
+            ) else 0.0,
+            "augmentation": augmentation_log,
+        }
+
+        return data
+
     # ------------------------------------------------------------------
-    # Health check (unchanged)
+    # Health check
     # ------------------------------------------------------------------
 
     async def health_check(self) -> Dict[str, Any]:
         """Check LLM and augmentation service health"""
         import aiohttp
 
+        cfg = self.backend_config
         result = {
             "status": "unhealthy",
             "url": self.url,
             "model": self.model,
             "provider": self.provider,
+            "backend": cfg.backend,
+            "api": None,
             "available_models": [],
             "last_check": datetime.now().isoformat(),
             "error": None,
+            "note": None,
             "searxng_url": self.searxng_url,
             "searxng_status": "unchecked",
             "qdrant_url": self.qdrant_url,
@@ -1242,23 +1265,32 @@ class SophiaLLMClient:
             "tei_url": self.tei_url,
             "tei_status": "unchecked",
         }
+        if cfg.backend == BACKEND_BROKER:
+            result["broker_url"] = cfg.url
+            result["broker_service"] = cfg.broker_service
 
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    f"{self.url}/api/tags",
-                    timeout=aiohttp.ClientTimeout(total=5)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        result["status"] = "healthy"
-                        result["available_models"] = [
-                            m["name"] for m in data.get("models", [])
-                        ]
-                    else:
-                        result["error"] = f"HTTP {response.status}"
-        except Exception as e:
-            result["error"] = str(e)
+            probe = await llm_backends.probe(self._session(), cfg)
+            result["api"] = probe.get("api")
+            result["available_models"] = probe.get("models") or []
+            result["note"] = probe.get("note")
+            if cfg.backend == BACKEND_BROKER:
+                result["broker_active_service"] = probe.get("active_service")
+                result["broker_service_active"] = probe.get("service_active")
+                result["broker_queue_depth"] = probe.get("queue_depth")
+            if not probe.get("ok"):
+                result["error"] = probe.get("error")
+            elif probe.get("model_found") is False:
+                result["error"] = (
+                    f"model '{self.model}' is not served by this endpoint "
+                    f"(available: {', '.join(result['available_models'])})"
+                )
+            else:
+                result["status"] = "healthy"
+                if probe.get("api"):
+                    self._api = probe["api"]
+        except Exception as e:  # noqa: BLE001
+            result["error"] = str(e) or e.__class__.__name__
 
         # Check SearXNG
         try:
@@ -1795,10 +1827,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up SOPHIA Core from a config entry"""
 
-    _LOGGER.info("Setting up SOPHIA Core v1.5.1...")
+    _LOGGER.info("Setting up SOPHIA Core v%s...", SOPHIA_CORE_VERSION)
 
-    mistral_url = entry.data.get("ollama_url", "http://localhost:11434")
-    mistral_model = entry.data.get("ollama_model", "mistral:latest")
+    backend_config = LLMBackendConfig.from_entry_data(entry.data)
     searxng_url = entry.data.get("searxng_url", DEFAULT_SEARXNG_URL)
     qdrant_url = entry.data.get("qdrant_url", DEFAULT_QDRANT_URL)
     tei_url = entry.data.get("tei_url", DEFAULT_TEI_URL)
@@ -1807,18 +1838,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     token_tracker = TokenUsageTracker(hass)
     await token_tracker.async_load()
 
-    registry = SophiaModuleRegistry(hass, event_logger)
+    registry = hass.data.get(SHARED_REGISTRY_KEY)
+    if isinstance(registry, SophiaModuleRegistry):
+        registry.event_logger = event_logger
+        _LOGGER.info(
+            "Kept module registry across reload: %s",
+            ", ".join(sorted(registry.modules)) or "empty",
+        )
+    else:
+        registry = SophiaModuleRegistry(hass, event_logger)
+        hass.data[SHARED_REGISTRY_KEY] = registry
 
-    llm_client = SophiaLLMClient(
-        hass=hass,
-        url=mistral_url,
-        model=mistral_model,
-        event_logger=event_logger,
-        token_tracker=token_tracker,
-        searxng_url=searxng_url,
-        qdrant_url=qdrant_url,
-        tei_url=tei_url,
-    )
+    # Modules keep a reference to the client they got at their own setup.
+    # Reuse one client object across core reloads and reconfigure it in place,
+    # so a backend change from the options flow reaches every module without
+    # a Home Assistant restart.
+    llm_client = hass.data.get(SHARED_LLM_CLIENT_KEY)
+    if isinstance(llm_client, SophiaLLMClient):
+        llm_client.reconfigure(
+            backend_config=backend_config,
+            event_logger=event_logger,
+            token_tracker=token_tracker,
+            searxng_url=searxng_url,
+            qdrant_url=qdrant_url,
+            tei_url=tei_url,
+        )
+        _LOGGER.info("Reconfigured shared LLM client in place: %s", llm_client.provider)
+    else:
+        llm_client = SophiaLLMClient(
+            hass=hass,
+            backend_config=backend_config,
+            event_logger=event_logger,
+            token_tracker=token_tracker,
+            searxng_url=searxng_url,
+            qdrant_url=qdrant_url,
+            tei_url=tei_url,
+        )
+        hass.data[SHARED_LLM_CLIENT_KEY] = llm_client
 
     dashboard_manager = SophiaDashboardManager(hass, registry)
 
@@ -1838,14 +1894,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await dashboard_manager.create_dashboard()
 
     from homeassistant.helpers.event import async_call_later
-    async_call_later(hass, 10, delayed_dashboard_create)
+    entry.async_on_unload(async_call_later(hass, 10, delayed_dashboard_create))
 
     @callback
     def handle_module_change(event: Event):
-        asyncio.create_task(dashboard_manager.update_dashboard())
+        hass.async_create_task(dashboard_manager.update_dashboard())
 
-    hass.bus.async_listen(EVENT_MODULE_REGISTERED, handle_module_change)
-    hass.bus.async_listen(EVENT_MODULE_UNREGISTERED, handle_module_change)
+    # Removed again on unload, so a reload does not stack duplicate handlers.
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_MODULE_REGISTERED, handle_module_change)
+    )
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_MODULE_UNREGISTERED, handle_module_change)
+    )
 
     # ------------------------------------------------------------------
     # Services
@@ -1926,6 +1987,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         message = f"**LLM:** {health.get('status')}\n"
         message += f"URL: {health.get('url')}\n"
         message += f"Model: {health.get('model')}\n"
+        message += f"Backend: {health.get('provider')} ({health.get('api') or '?'} API)\n"
+        if health.get("note"):
+            message += f"Note: {health.get('note')}\n"
         if ok:
             message += f"Models: {', '.join(health.get('available_models', []))}\n"
         else:
@@ -2069,9 +2133,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_register(DOMAIN, "reset_token_stats", handle_reset_token_stats)
 
     event_logger.log_event("core_started", {
-        "version": "1.5.1",
-        "llm_url": mistral_url,
-        "llm_model": mistral_model,
+        "version": SOPHIA_CORE_VERSION,
+        "llm_backend": backend_config.backend,
+        "llm_url": llm_client.url,
+        "llm_model": llm_client.model,
         "llm_provider": llm_client.provider,
         "searxng_url": searxng_url,
         "qdrant_url": qdrant_url,
@@ -2082,7 +2147,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     registry.register_module(DOMAIN, {
         "name": "SOPHIA Core",
-        "version": "1.5.1",
+        "version": SOPHIA_CORE_VERSION,
         "sensors": [
             "sensor.sophia_core_status",
             "sensor.sophia_llm_status",
@@ -2106,9 +2171,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         },
     })
 
-    _LOGGER.info("SOPHIA Core v1.5.1 setup complete")
+    _LOGGER.info("SOPHIA Core v%s setup complete", SOPHIA_CORE_VERSION)
     _LOGGER.info(
-        "LLM: %s (model: %s, provider: %s)", mistral_url, mistral_model, llm_client.provider
+        "LLM: %s (model: %s, backend: %s, timeout: %ss)",
+        llm_client.url, llm_client.model, llm_client.provider, backend_config.timeout
     )
     _LOGGER.info(
         "Augmentation: SearXNG=%s, Qdrant=%s, TEI=%s", searxng_url, qdrant_url, tei_url
@@ -2126,13 +2192,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if token_tracker:
             await token_tracker.async_save()
 
+        # Only core leaves the registry. The other modules are still loaded
+        # and keep their registration across a core reload (the registry
+        # object is shared, see SHARED_REGISTRY_KEY).
         registry = hass.data[DOMAIN].get("registry")
-        if registry:
-            for module_id in list(registry.modules.keys()):
-                if module_id != DOMAIN:
-                    registry.unregister_module(module_id)
-            if DOMAIN in registry.modules:
-                registry.unregister_module(DOMAIN)
+        if registry and DOMAIN in registry.modules:
+            registry.unregister_module(DOMAIN)
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
