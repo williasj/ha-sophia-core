@@ -1,0 +1,129 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "SOPHIA Core LLM backend",
+        "description": "Choose how SOPHIA reaches its language model.",
+        "data": {
+          "llm_backend": "LLM backend"
+        }
+      },
+      "ollama": {
+        "title": "Ollama",
+        "description": "Native Ollama API (for example http://192.168.1.10:11434).\n\n{detail}",
+        "data": {
+          "llm_url": "Ollama URL",
+          "llm_model": "Model (for example qwen3:8b)",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "openai": {
+        "title": "OpenAI-compatible server",
+        "description": "vLLM, llama.cpp server, LM Studio, LocalAI or any server with /v1/chat/completions. Enter the base URL with or without /v1.\n\n{detail}",
+        "data": {
+          "llm_url": "Server URL (for example http://192.168.1.10:8000)",
+          "llm_model": "Model id as listed by /v1/models",
+          "llm_api_key": "API key (leave empty if not required)",
+          "disable_thinking": "Disable model thinking (Qwen3 / DeepSeek-R1 style models answer directly)",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "broker": {
+        "title": "GPU broker",
+        "description": "Base URL of the GPU broker (for example http://192.168.1.10:8700). SOPHIA asks the broker to hold its requests while it swaps models.\n\n{detail}",
+        "data": {
+          "llm_url": "Broker URL",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "broker_service": {
+        "title": "Broker service",
+        "description": "Pick the broker service SOPHIA should use. A parked service is woken by the broker on the first request.\n\n{detail}",
+        "data": {
+          "broker_service": "Service",
+          "llm_model": "Model",
+          "disable_thinking": "Disable model thinking (Qwen3 / DeepSeek-R1 style models answer directly)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the endpoint. See the details below.",
+      "model_not_found": "That model is not served by this endpoint. See the list below.",
+      "no_llm_services": "The broker has no LLM services."
+    },
+    "abort": {
+      "single_instance_allowed": "SOPHIA Core is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SOPHIA Core LLM backend",
+        "description": "Choose how SOPHIA reaches its language model.",
+        "data": {
+          "llm_backend": "LLM backend"
+        }
+      },
+      "ollama": {
+        "title": "Ollama",
+        "description": "Native Ollama API (for example http://192.168.1.10:11434).\n\n{detail}",
+        "data": {
+          "llm_url": "Ollama URL",
+          "llm_model": "Model (for example qwen3:8b)",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "openai": {
+        "title": "OpenAI-compatible server",
+        "description": "vLLM, llama.cpp server, LM Studio, LocalAI or any server with /v1/chat/completions. Enter the base URL with or without /v1.\n\n{detail}",
+        "data": {
+          "llm_url": "Server URL (for example http://192.168.1.10:8000)",
+          "llm_model": "Model id as listed by /v1/models",
+          "llm_api_key": "API key (leave empty if not required)",
+          "disable_thinking": "Disable model thinking (Qwen3 / DeepSeek-R1 style models answer directly)",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "broker": {
+        "title": "GPU broker",
+        "description": "Base URL of the GPU broker (for example http://192.168.1.10:8700). SOPHIA asks the broker to hold its requests while it swaps models.\n\n{detail}",
+        "data": {
+          "llm_url": "Broker URL",
+          "llm_timeout": "Request timeout (includes time spent waiting for a GPU broker model swap)",
+          "searxng_url": "SearXNG URL (web search, optional)",
+          "qdrant_url": "Qdrant URL (RAG, optional)",
+          "tei_url": "TEI embeddings URL (RAG, optional)"
+        }
+      },
+      "broker_service": {
+        "title": "Broker service",
+        "description": "Pick the broker service SOPHIA should use. A parked service is woken by the broker on the first request.\n\n{detail}",
+        "data": {
+          "broker_service": "Service",
+          "llm_model": "Model",
+          "disable_thinking": "Disable model thinking (Qwen3 / DeepSeek-R1 style models answer directly)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the endpoint. See the details below.",
+      "model_not_found": "That model is not served by this endpoint. See the list below.",
+      "no_llm_services": "The broker has no LLM services."
+    }
+  }
+}
