@@ -188,7 +188,43 @@ def test_build_request_shapes():
     assert "chat_template_kwargs" not in payload
     url, payload = lb.build_generate_request(cfg, "ollama", "hi")
     assert url == "http://h:8000/api/generate"
-    assert payload == {"model": "m", "prompt": "hi", "stream": False}
+    assert payload == {"model": "m", "prompt": "hi", "stream": False,
+                       "options": {"num_predict": lb.DEFAULT_MAX_OUTPUT_TOKENS}}
+
+
+def test_openai_request_carries_the_output_cap():
+    cfg = lb.LLMBackendConfig("broker", "http://b:8700", "m", broker_service="vllm-qwen38")
+    _url, payload = lb.build_generate_request(cfg, "openai", "hi")
+    assert payload["max_tokens"] == lb.DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def test_context_slot_defaults_and_clamps():
+    cfg = lb.LLMBackendConfig.from_entry_data({"llm_backend": "broker",
+                                               "llm_url": "http://b:8700/vllm-qwen38"})
+    assert cfg.context_tokens == 151552 and cfg.max_output_tokens == 8192
+    cfg = lb.LLMBackendConfig.from_entry_data({"llm_backend": "broker", "llm_url": "http://b:8700",
+                                               "llm_context_tokens": 8000,
+                                               "llm_max_output_tokens": 999999})
+    assert cfg.context_tokens == 8000 and cfg.max_output_tokens == 4000
+
+
+def test_prompt_that_fits_one_slot_passes_the_check():
+    cfg = lb.LLMBackendConfig("broker", "http://b:8700", "m", broker_service="vllm-qwen38")
+    lb.check_context(cfg, "x" * 300000)   # about 100k tokens, fits 151552
+
+
+def test_prompt_over_one_slot_fails_before_sending():
+    cfg = lb.LLMBackendConfig("broker", "http://b:8700", "m", broker_service="vllm-qwen38")
+    with pytest.raises(lb.LLMError) as exc:
+        lb.check_context(cfg, "x" * 500000)
+    assert "151552-token context slot" in str(exc.value)
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            # no server listens here: the slot check must fail before any request
+            await lb.generate(session, cfg, "openai", "x" * 500000, module_id="t")
+    with pytest.raises(lb.LLMError):
+        run(main())
 
 
 # ----------------------------------------------------------------------

@@ -14,6 +14,14 @@ SOPHIA can talk to three kinds of LLM endpoint:
             failing it, and 503/429 + Retry-After is retried until the
             configured timeout runs out.
 
+Context slot: the GPU broker serves at most two requests at once across all
+products, and the local model's KV cache is split between those two slots.
+Every request is checked against one slot (llm_context_tokens, default
+151552) before it is sent: the prompt estimate plus the output cap
+(llm_max_output_tokens, default 8192, sent as max_tokens / num_predict) must
+fit, otherwise the call fails with a clear LLMError instead of being rejected
+by the server or crowding the other slot.
+
 Every backend returns the same result shape to SOPHIA modules: a dict whose
 "response" key holds the answer text with any model reasoning removed, so the
 modules never need to know which backend is in use.
@@ -54,6 +62,8 @@ CONF_LLM_API_KEY = "llm_api_key"
 CONF_BROKER_SERVICE = "broker_service"
 CONF_LLM_TIMEOUT = "llm_timeout"
 CONF_DISABLE_THINKING = "disable_thinking"
+CONF_LLM_CONTEXT_TOKENS = "llm_context_tokens"
+CONF_LLM_MAX_OUTPUT_TOKENS = "llm_max_output_tokens"
 
 # Keys used by sophia_core <= 1.5.x. Still read so existing installs keep
 # working without a config entry migration (and a rollback stays possible).
@@ -72,6 +82,13 @@ MAX_LLM_TIMEOUT = 1800
 BROKER_MAX_HOLD_SECONDS = 600
 DEFAULT_RETRY_AFTER = 5
 PROBE_TIMEOUT = 8
+# One of the broker's two context slots (vLLM max_model_len).
+DEFAULT_CONTEXT_TOKENS = 151552
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
+MIN_CONTEXT_TOKENS = 2048
+# Conservative estimate: overcounts tokens for English, JSON and code.
+CHARS_PER_TOKEN = 3
+REQUEST_OVERHEAD_TOKENS = 512
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 
@@ -130,6 +147,8 @@ class LLMBackendConfig:
     broker_service: str = ""
     timeout: int = DEFAULT_LLM_TIMEOUT
     disable_thinking: bool = True
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
 
     @classmethod
     def from_entry_data(cls, data: Dict[str, Any]) -> "LLMBackendConfig":
@@ -156,6 +175,12 @@ class LLMBackendConfig:
         timeout = _as_int(data.get(CONF_LLM_TIMEOUT), DEFAULT_LLM_TIMEOUT)
         timeout = max(MIN_LLM_TIMEOUT, min(MAX_LLM_TIMEOUT, timeout))
         disable_thinking = data.get(CONF_DISABLE_THINKING, True)
+        context_tokens = max(
+            MIN_CONTEXT_TOKENS,
+            _as_int(data.get(CONF_LLM_CONTEXT_TOKENS), DEFAULT_CONTEXT_TOKENS),
+        )
+        max_output = _as_int(data.get(CONF_LLM_MAX_OUTPUT_TOKENS), DEFAULT_MAX_OUTPUT_TOKENS)
+        max_output = max(256, min(max_output, context_tokens // 2))
         return cls(
             backend=backend,
             url=normalize_url(url, backend),
@@ -164,6 +189,8 @@ class LLMBackendConfig:
             broker_service=service,
             timeout=timeout,
             disable_thinking=bool(disable_thinking),
+            context_tokens=context_tokens,
+            max_output_tokens=max_output,
         )
 
     @property
@@ -267,17 +294,38 @@ def build_generate_request(
             "model": cfg.model,
             "prompt": prompt,
             "stream": False,
+            "options": {"num_predict": cfg.max_output_tokens},
         }
     payload: Dict[str, Any] = {
         "model": cfg.model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
+        "max_tokens": cfg.max_output_tokens,
     }
     if cfg.disable_thinking and send_thinking_flag:
         # Honoured by vLLM, SGLang and llama.cpp chat templates (Qwen3,
         # DeepSeek-R1 style). Templates without the variable ignore it.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     return f"{cfg.base_url}/v1/chat/completions", payload
+
+
+def estimate_tokens(text: str) -> int:
+    """Upper-bound token estimate for a prompt (CHARS_PER_TOKEN chars each)."""
+    return (len(text or "") + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def check_context(cfg: LLMBackendConfig, prompt: str) -> None:
+    """Raise LLMError when the prompt plus the output cap does not fit one slot."""
+    need = estimate_tokens(prompt) + cfg.max_output_tokens + REQUEST_OVERHEAD_TOKENS
+    if need > cfg.context_tokens:
+        room = cfg.context_tokens - cfg.max_output_tokens - REQUEST_OVERHEAD_TOKENS
+        raise LLMError(
+            f"prompt is about {estimate_tokens(prompt)} tokens; the "
+            f"{cfg.context_tokens}-token context slot leaves room for at most "
+            f"{max(0, room)} prompt tokens with a {cfg.max_output_tokens}-token "
+            f"answer. Shorten the prompt (fewer entities or history) or lower "
+            f"{CONF_LLM_MAX_OUTPUT_TOKENS}."
+        )
 
 
 def parse_generate_response(api: str, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -340,6 +388,7 @@ async def generate(
     reply is under "raw". "_parsed" carries token counts and timings for the
     caller's usage tracking.
     """
+    check_context(cfg, prompt)
     deadline = time.monotonic() + cfg.timeout
     send_thinking_flag = True
     attempts = 0
